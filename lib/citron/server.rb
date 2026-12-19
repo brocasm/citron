@@ -345,6 +345,17 @@ module Citron
       # Guard before the response setup so a refusal keeps the JSON error body
       # (streaming headers would otherwise be written first).
       return unless memory_guard(res, ids)
+      # Debug instrumentation: sample host RAM during long prefills so a
+      # post-mortem can trace the pressure curve (the per-32k samples only;
+      # short prefills are covered by the generation log's memory context).
+      next_sample = 32 * 1024
+      timings.on_progress = lambda do |p|
+        if p[:processed] >= next_sample
+          warn format("citron %s: prefill %d tokens processed, %d MiB available",
+                      base[:id], p[:processed], (self.class.available_memory_bytes || 0)/1024**2)
+          next_sample += 32 * 1024
+        end
+      end
       generate = proc do |&emit|
         usage = stats = nil
         finish = 'error'
@@ -356,9 +367,10 @@ module Citron
             timings.on_token = ->(n) { metrics.token(n) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
             stats = timings.to_h
-            warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+            warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s); %d MiB available, cache %d MiB",
                         base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                        stats[:predicted_n], stats[:predicted_per_second])
+                        stats[:predicted_n], stats[:predicted_per_second],
+                        (self.class.available_memory_bytes || 0)/1024**2, @cache.resident_bytes/1024**2)
             finish = reason
             [reason, usage, stats]
           rescue Errno::EPIPE, Errno::ECONNRESET, IOError

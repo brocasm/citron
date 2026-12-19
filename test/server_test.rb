@@ -507,4 +507,54 @@ class ServerTest < Minitest::Test
       ENV['CITRON_MEMORY_FLOOR_MIB'] = env
     end
   end
+
+  def test_generation_log_carries_memory_context
+    out = nil
+    Citron::Server.stub(:available_memory_bytes, 12*1024**3) do
+      out = capture_io { request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['hello']) }.last
+    end
+    # The debug line must carry MemAvailable and the cache size so a post-mortem
+    # can correlate prompt size with host RAM pressure at the generation boundary.
+    assert_match(/\d+ MiB available/, out)
+    assert_match(/cache \d+ MiB/, out)
+  end
+
+  def test_long_prefill_samples_memory_every_32k_tokens
+    # 65k fresh tokens: one sample at the 32k boundary.
+    out = nil
+    Citron::Server.stub(:available_memory_bytes, 12*1024**3) do
+      generate = lambda do |ids, limit, timings:, **|
+        timings.start_prompt(ids.size, 0)
+        timings.advance_prompt(65_536)
+        timings.finish_prompt
+      end
+      out = capture_io { run_request(generate) }.last
+    end
+    assert_match(/prefill 65536 tokens processed/, out,
+                 'a long prefill must sample memory at the 32k boundary')
+  end
+
+  def test_short_prefill_does_not_sample_memory
+    out = nil
+    Citron::Server.stub(:available_memory_bytes, 12*1024**3) do
+      generate = lambda do |ids, limit, timings:, **|
+        timings.start_prompt(ids.size, 0)
+        timings.advance_prompt(1024)
+        timings.finish_prompt
+      end
+      out = capture_io { run_request(generate) }.last
+    end
+    refute_match(/tokens processed/, out, 'a short prefill must not sample memory')
+  end
+
+  def run_request(generate)
+    res = Response.new(200)
+    Citron::Vocab.stub(:tokens, [11, 12]) do
+      @cache.stub(:generate, generate) do
+        @server.handle(Request.new('/v1/chat/completions', 'POST',
+                                   JSON.generate({messages: [{role: 'user', content: 'Hi'}]})), res)
+      end
+    end
+    res.status
+  end
 end
