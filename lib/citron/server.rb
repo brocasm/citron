@@ -237,17 +237,26 @@ module Citron
     # Guard rail: check host RAM before a generation can grow the checkpoint
     # history. Below the floor, drop the cached payloads (next request starts
     # cold) and refuse with 503 instead of letting the kernel crash the box.
+    # Also refuse when the resident cache already leaves too little headroom:
+    # a long prompt would push MemAvailable under the floor mid-prefill.
     def memory_guard(res, ids)
       return true unless memory_floor.positive?
       available = self.class.available_memory_bytes
       return true unless available
-      if available < memory_floor*1024**2
-        warn "citron: memory guard: #{available/1024**2} MiB available < #{memory_floor} MiB floor; dropping cache"
+      resident = @cache ? @cache.resident_bytes : 0
+      # Headroom = available - floor. The cache plus a new generation must fit
+      # in it; otherwise the prefill would thrash before the next guard check.
+      headroom = available - memory_floor*1024**2
+      if available < memory_floor*1024**2 || resident > headroom
+        reason = available < memory_floor*1024**2 ?
+          "#{available/1024**2} MiB available < #{memory_floor} MiB floor" :
+          "cache #{resident/1024**2} MiB exceeds headroom #{headroom/1024**2} MiB"
+        warn "citron: memory guard: #{reason}; dropping cache"
         # Serialize the drop with generations: a running graph must finish before
         # its device buffers are released. shortcut: waits for the current
         # generation; aborting it mid-flight needs a per-checkpoint hook.
         @slot.synchronize { @cache.drop_all }
-        error(res, 503, "Server memory too low (#{available/1024**2} MiB available, floor #{memory_floor} MiB)", 'memory_guard')
+        error(res, 503, "Server memory too low (#{reason})", 'memory_guard')
         record_rejection(ids.size)
         return false
       end

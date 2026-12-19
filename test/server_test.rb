@@ -493,6 +493,31 @@ class ServerTest < Minitest::Test
     end
   end
 
+  def test_memory_guard_refuses_when_cache_too_large_for_available_ram
+    # Cache already holds 15 GiB; MemAvailable is 16 GiB (above the 2 GiB floor).
+    # Headroom = 16 - 2 = 14 GiB. The cache (15 GiB) exceeds it, so the guard
+    # must refuse: a new generation would push MemAvailable under the floor.
+    @cache.define_singleton_method(:resident_bytes) { 15*1024**3 }
+    Citron::Server.stub(:available_memory_bytes, 16*1024**3) do
+      status, body = request({messages: [{role: 'user', content: 'Hi'}]})
+      assert_equal 503, status
+      error = JSON.parse(body).fetch('error')
+      assert_equal 'memory_guard', error.fetch('code')
+      assert_match(/cache/, error.fetch('message'))
+      assert @cache.dropped?, 'the guard must drop the oversized cache'
+    end
+  end
+
+  def test_memory_guard_passes_when_cache_fits_available_ram
+    # Cache 2 GiB, MemAvailable 16 GiB: plenty of room, must pass.
+    @cache.define_singleton_method(:resident_bytes) { 2*1024**3 }
+    Citron::Server.stub(:available_memory_bytes, 16*1024**3) do
+      status, = request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['hello'])
+      assert_equal 200, status
+      refute @cache.dropped?
+    end
+  end
+
   def test_guard_disables_itself_when_the_floor_environment_is_invalid
     env = ENV.fetch('CITRON_MEMORY_FLOOR_MIB', '2048')
     begin
