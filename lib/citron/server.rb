@@ -131,8 +131,8 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 1024,
+                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -147,7 +147,8 @@ module Citron
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
+                               storage:cache_storage,images:@images)
       @slot = Mutex.new
       @created = Time.now.to_i
       @metrics = Metrics.new
@@ -219,7 +220,7 @@ module Citron
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !!@images, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
@@ -417,7 +418,13 @@ module Citron
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        write = lambda do |data|
+          socket.write(data)
+        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+          disconnect_flag&.merge!(disconnected: true)
+          raise PromptCache::Cancelled
+        end
+        send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
           event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
@@ -432,18 +439,25 @@ module Citron
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
         end
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        begin
+          reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        rescue PromptCache::Cancelled
+          raise
+        rescue StandardError => e
+          warn "citron: #{e.full_message}"
+          send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+          write.call("data: [DONE]\n\n")
+          next
+        end
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-        socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-        # Closing the browser stream unwinds the active GPU request; the generate
-        # proc already flagged the disconnect for metrics.
-        disconnect_flag&.merge!(disconnected: true)
+        write.call("data: [DONE]\n\n")
+      rescue PromptCache::Cancelled
+        # The client closed the stream; disconnect_flag was merged in write.
       rescue StandardError => e
         warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
-        socket.write("data: [DONE]\n\n")
+        write.call("data: [DONE]\n\n")
       end
     end
 

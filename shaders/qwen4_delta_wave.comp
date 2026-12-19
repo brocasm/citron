@@ -19,7 +19,8 @@ void main() {
     uint head=row/128, state=p.state+row*128+lane;
     precise vec4 s0=load4(state), s1=load4(state+64);
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
-    const uint CHUNK=4;
+    // Keep two tokens of keys, queries and coefficients live per lane.
+    const uint CHUNK=2;
     for(uint group=0;group<valid;group+=CHUNK) {
         vec4 keys0[CHUNK], keys1[CHUNK], queries0[CHUNK], queries1[CHUNK], coeff[CHUNK];
         float values[CHUNK];

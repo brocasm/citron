@@ -64,11 +64,19 @@ module Citron
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
-    def transfer_kv(ctx, tokens, data = nil)
-      @kv_layout.map do |offset,stride,ratio|
+    # RAM keeps one string per range. A file packs the ranges consecutively,
+    # so a prefix restore must skip the unused suffix of each saved range.
+    def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
+      file = kv.is_a?(File)
+      @kv_layout.each do |offset,stride,ratio|
         n = (tokens/ratio)*stride*4
-        Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,data&.next)
+        data = file ? kv.fileno : kv[pos]
+        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+                                     data,file ? pos : nil,!!stored_tokens)
+        kv << result unless file || stored_tokens
+        pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
       end
+      pos
     end
 
     attr_accessor :workspace_bytes

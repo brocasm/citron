@@ -18,7 +18,7 @@ void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t par
 void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups);
 int citron_upload(Compute *c);
 int citron_upload_region(Compute *c, Compute *owner, uint32_t offset);
-int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t chunk, void *data, uint32_t bytes, int upload);
+int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t bytes, int upload);
 int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count);
 uint32_t citron_host_table_offset(Compute *c);
 void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes);
