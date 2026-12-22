@@ -20,8 +20,8 @@ class Citri::Engine::Qwen4::RX7900XTX
     # so that a context the card cannot hold fails before the first request.
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
-    # The VRAM that the image encoder could have.
-    def room_for_images = Compute.vram_available(@gpu_index)
+    # The VRAM that the image encoder could have, moving the session's K/V out.
+    def room_for_images = Compute.vram_available(@gpu_index) + (kv_region && !kv_region.released? ? kv_region.bytes : 0)
 
     # Without images (when the image encoder cannot fit).
     def disable_images
@@ -42,7 +42,11 @@ class Citri::Engine::Qwen4::RX7900XTX
       @lifetime = nil
     end
 
+    def kv_region = @target&.kv_region
+
     def bind(sampling,_prompt_tokens)
+      # Parking and the new graphs need the session's K/V back first.
+      restore_text(nil)
       # Record the long-prompt schedules once; the same graphs accept short tails.
       batch = Qwen4.prefill_batch(looped: @looped)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
@@ -56,26 +60,56 @@ class Citri::Engine::Qwen4::RX7900XTX
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime) do |target|
+                         lifetime:@lifetime,kv_region:!!@images) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
       if @images
-        @images.gpu_address = Compute.pci_address(@target.context)
+        @vram = VRAMCounter.new(Compute.pci_address(@target.context))
+        @images.gpu_address = @vram.address
         @images.gate = method(:make_room)
       end
     end
 
-    # Before the image encoder opens on the GPU (Images#gate): refuses the
-    # image when bytes of VRAM are not free.
+    # Before the image encoder opens on the GPU (Images#gate): leaves bytes of
+    # VRAM free, moving the session's K/V to host memory (as parking does) and
+    # freeing its region when needed. Refuses the image when it cannot.
     def make_room(bytes)
       available = Compute.vram_available(@gpu_index)
       return if available >= bytes
-      message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
-      warn "error: refusing an image: #{message}"
-      raise ArgumentError, message
+      region = kv_region
+      unless region && !region.released? && available + region.bytes >= bytes
+        message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
+        warn "error: refusing an image: #{message}"
+        raise ArgumentError, message
+      end
+      warn "moving the session's K/V out of GPU memory for the image encoder"
+      tokens = @target.position
+      kv = []
+      @target.transfer_kv(tokens, kv) if tokens.positive?
+      used = @vram.used
+      region.release
+      @swapped = [tokens, kv]
+      @vram.wait { |now| now <= used - region.bytes + VRAMCounter::SLACK }
+      @before_encoder = @vram.used
+    end
+
+    # Before the text model runs again: the encoder closes, the K/V region
+    # gets memory back and the session's K/V returns to it.
+    def restore_text(timings)
+      return unless @swapped
+      work = lambda do
+        @images&.close_gpu
+        @vram.wait { |now| now <= @before_encoder + VRAMCounter::SLACK }
+        kv_region.acquire
+        tokens, kv = @swapped
+        @target.transfer_kv(tokens, kv, tokens) if tokens.positive?
+        @swapped = nil
+        warn "restored the session's K/V"
+      end
+      timings ? timings.excluded(&work) : work.call
     end
 
     # Prefills ids[pos...stop], injecting the drafter's features.
@@ -86,6 +120,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         @encode_images = false
         timings ? timings.excluded { @images.encode(ids, pos) } : @images.encode(ids, pos)
       end
+      restore_text(timings)
       if @drafter && stop-pos > 2048
         # Everything before this suffix falls out of the drafter's sliding window.
         @drafter.rewind(nil)
@@ -114,6 +149,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     # Steps the last prompt token and decodes up to limit tokens.
     def decode(ids, boundary, limit, sampling, seed, timings, &emit)
+      restore_text(timings)
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)

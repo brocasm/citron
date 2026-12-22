@@ -2,8 +2,19 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+typedef struct CitriRegion CitriRegion;
 int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out);
+void citri_region_free(CitriRegion *r);
+int citri_region_release(CitriRegion *r);
+int citri_region_acquire(CitriRegion *r);
 int citri_pci_address(Compute *c, char out[16]);
+uint64_t citri_region_alignment(Compute *c);
+int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uint64_t *ranges, uint32_t count);
+int citri_side_create(Compute *c, uint64_t bytes);
+int citri_side_copy(Compute *c, const uint64_t *triples, uint32_t count, int to_side);
+int citri_keep_image(Compute *c, const uint64_t *ranges, uint32_t count);
+int citri_restore_image(Compute *c);
 
 /* A mode names one recorded schedule: its kind in the top 8 bits and a
  * subtype in the low 24. */

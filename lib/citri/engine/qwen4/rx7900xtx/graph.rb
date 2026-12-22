@@ -31,6 +31,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       @placement_schedules = []
       @zero = []
       @kv_layout = []
+      @kv_ranges = []
       @checkpoints = {}
       @emb = meta('embedding_length')
       @eps = bits(meta('attention.layer_norm_rms_epsilon'))
@@ -87,7 +88,12 @@ class Citri::Engine::Qwen4::RX7900XTX
       File.join(ROOT, "build/#{dir}/#{name}.spv")
     end
 
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, lifetime: nil)
+    # The arena's K/V caches as words first and count, each on whole pages, so
+    # that a KVRegion can bind them to memory of its own.
+    attr_reader :kv_ranges
+
+    # region: a KVRegion that holds this arena's K/V (resident only).
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, lifetime: nil, region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
@@ -131,6 +137,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
+          region&.place(self, ctx, lifetime) unless @owner
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
@@ -266,6 +273,17 @@ class Citri::Engine::Qwen4::RX7900XTX
       offset
     end
 
+    # Page-aligned at both ends (4 KiB, the sparse binding page), and listed
+    # in kv_ranges.
+    KV_PAGE = 1024
+    def reserve_kv(words)
+      @words = (@words + KV_PAGE - 1) / KV_PAGE * KV_PAGE
+      offset = reserve(words)
+      @words = (@words + KV_PAGE - 1) / KV_PAGE * KV_PAGE
+      @kv_ranges << [offset, @words - offset]
+      offset
+    end
+
     # Addresses above the Vulkan arena limit identify batch-local scratch until
     # both command schedules have been built, including per-token offsets.
     TEMP_BASE = 1 << 31
@@ -353,7 +371,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     def write_attention_cache(vec,blocks,_dim)
-      cache = reserve(@capacity * blocks * 9)
+      cache = reserve_kv(@capacity * blocks * 9)
       @kv_layout << [cache,blocks*9,1]
       record(0, blocks, 6, vec, cache, @position, blocks)
       cache
