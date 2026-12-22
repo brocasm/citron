@@ -2,7 +2,7 @@ ext = 'ext/citri/engine/qwen4/rx7900xtx'
 
 Gem::Specification.new do |s|
   s.name = 'citri-qwen4-rx7900xtx'
-  s.version = '0.1.3'
+  s.version = '0.1.4'
   s.summary = 'Citri engine for Qwen4-35B-A3B on the Radeon RX 7900 XTX (Vulkan, RDNA3)'
   s.description = 'Installing builds the engine: it fetches the pinned llama.cpp and Qwen4 LangFix commits and needs ' \
                   'Git with Git LFS, CMake, C and C++ compilers with OpenMP, Vulkan headers and loader, glslc, SPIR-V Tools and unzip.'
