@@ -64,35 +64,45 @@ static VALUE vision_close(VALUE self, VALUE value) {
     return Qnil;
 }
 
-// Returns [embeddings, positions, n_pos, id]: float32 rows of the model's
-// input width, one per image token; uint32 (t, y, x) per token relative to
-// the image's first position; the positions the image advances; and the
-// image's SHA-256 in hex.
-static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
-    struct vision *v = vision(value);
-    mtmd_context *ctx = v->ctx;
+// The image chunk of one image: decoded, resized and split into tokens by
+// mtmd's preprocessing, which does not run the encoder.
+struct image_chunk {
+    struct mtmd_helper_bitmap_wrapper bitmap;
+    mtmd_input_chunks *chunks;
+    const mtmd_input_chunk *image;
+};
+
+static void free_chunk(struct image_chunk *c) {
+    if (c->chunks) mtmd_input_chunks_free(c->chunks);
+    free_bitmap(&c->bitmap);
+}
+
+static void tokenize_image(mtmd_context *ctx, VALUE bytes, struct image_chunk *c) {
     StringValue(bytes);
     struct mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-    struct mtmd_helper_bitmap_wrapper bitmap =
-        mtmd_helper_bitmap_init_from_buf(ctx, (const unsigned char *)RSTRING_PTR(bytes), RSTRING_LEN(bytes), false, opt);
-    if (!bitmap.bitmap) rb_raise(rb_eArgError, "could not decode the image");
-    const mtmd_bitmap *bitmaps[] = {bitmap.bitmap};
+    c->bitmap = mtmd_helper_bitmap_init_from_buf(ctx, (const unsigned char *)RSTRING_PTR(bytes), RSTRING_LEN(bytes), false, opt);
+    c->chunks = NULL;
+    c->image = NULL;
+    if (!c->bitmap.bitmap) rb_raise(rb_eArgError, "could not decode the image");
+    const mtmd_bitmap *bitmaps[] = {c->bitmap.bitmap};
     mtmd_input_text text = {mtmd_default_marker(), strlen(mtmd_default_marker()), false, true};
-    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
-    int32_t status = mtmd_tokenize(ctx, chunks, &text, bitmaps, 1);
-    const mtmd_input_chunk *image = NULL;
-    for (size_t i = 0; status == 0 && i < mtmd_input_chunks_size(chunks); ++i) {
-        const mtmd_input_chunk *chunk = mtmd_input_chunks_get(chunks, i);
-        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) image = chunk;
+    c->chunks = mtmd_input_chunks_init();
+    int32_t status = mtmd_tokenize(ctx, c->chunks, &text, bitmaps, 1);
+    for (size_t i = 0; status == 0 && i < mtmd_input_chunks_size(c->chunks); ++i) {
+        const mtmd_input_chunk *chunk = mtmd_input_chunks_get(c->chunks, i);
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) c->image = chunk;
     }
-    if (!image || mtmd_encode_chunk(ctx, image) != 0) {
-        mtmd_input_chunks_free(chunks);
-        free_bitmap(&bitmap);
-        rb_raise(rb_eRuntimeError, "could not encode the image");
+    if (!c->image) {
+        free_chunk(c);
+        rb_raise(rb_eArgError, "could not tokenize the image");
     }
+}
+
+// [positions, n_pos]: uint32 (t, y, x) per token relative to the image's first
+// position, and the positions the image advances.
+static VALUE chunk_positions(const mtmd_input_chunk *image) {
     size_t n = mtmd_input_chunk_get_n_tokens(image);
     const mtmd_image_tokens *tokens = mtmd_input_chunk_get_tokens_image(image);
-    VALUE embeddings = rb_str_new((const char *)mtmd_get_output_embd(ctx), (long)(n * v->width * sizeof(float)));
     VALUE positions = rb_str_new(NULL, (long)(n * 3 * sizeof(uint32_t)));
     uint32_t *pos = (uint32_t *)RSTRING_PTR(positions);
     for (size_t i = 0; i < n; ++i) {
@@ -101,11 +111,33 @@ static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
         pos[i * 3 + 1] = p.y;
         pos[i * 3 + 2] = p.x;
     }
-    VALUE result = rb_ary_new_from_args(4, embeddings, positions, INT2NUM(mtmd_input_chunk_get_n_pos(image)),
-                                        rb_str_new_cstr(mtmd_image_tokens_get_id(tokens)));
-    mtmd_input_chunks_free(chunks);
-    free_bitmap(&bitmap);
+    return rb_ary_new_from_args(2, positions, INT2NUM(mtmd_input_chunk_get_n_pos(image)));
+}
+
+// Returns [positions, n_pos] (see chunk_positions) without encoding.
+static VALUE vision_tokenize(VALUE self, VALUE value, VALUE bytes) {
+    struct image_chunk c;
+    tokenize_image(vision(value)->ctx, bytes, &c);
+    VALUE result = chunk_positions(c.image);
+    free_chunk(&c);
     return result;
+}
+
+// Returns [embeddings, positions, n_pos]: float32 rows of the model's input
+// width, one per image token, then as tokenize.
+static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
+    struct vision *v = vision(value);
+    struct image_chunk c;
+    tokenize_image(v->ctx, bytes, &c);
+    if (mtmd_encode_chunk(v->ctx, c.image) != 0) {
+        free_chunk(&c);
+        rb_raise(rb_eRuntimeError, "could not encode the image");
+    }
+    size_t n = mtmd_input_chunk_get_n_tokens(c.image);
+    VALUE embeddings = rb_str_new((const char *)mtmd_get_output_embd(v->ctx), (long)(n * v->width * sizeof(float)));
+    VALUE rest = chunk_positions(c.image);
+    free_chunk(&c);
+    return rb_ary_new_from_args(3, embeddings, rb_ary_entry(rest, 0), rb_ary_entry(rest, 1));
 }
 
 void citri_init_vision(VALUE citri) {
@@ -114,4 +146,5 @@ void citri_init_vision(VALUE citri) {
     rb_define_singleton_method(vision_class, "native_open", vision_open, 4);
     rb_define_singleton_method(vision_class, "close", vision_close, 1);
     rb_define_singleton_method(vision_class, "encode", vision_encode, 2);
+    rb_define_singleton_method(vision_class, "tokenize", vision_tokenize, 2);
 }

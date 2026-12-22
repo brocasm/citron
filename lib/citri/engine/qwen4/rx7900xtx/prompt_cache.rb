@@ -23,7 +23,10 @@ class Citri::Engine::Qwen4::RX7900XTX
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
-    def begin_prompt = @drafter&.flush_injection
+    def begin_prompt
+      @drafter&.flush_injection
+      @encode_images = !!@images
+    end
 
     def release_device
       @lifetime&.close
@@ -52,6 +55,12 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     # Prefills ids[pos...stop], injecting the drafter's features.
     def prefill_segment(ids, pos, stop, timings)
+      # The images prefill will reach, encoded before it starts. Encoding is
+      # neither prefill nor decode.
+      if @encode_images
+        @encode_images = false
+        timings ? timings.excluded { @images.encode(ids, pos) } : @images.encode(ids, pos)
+      end
       if @drafter && stop-pos > 2048
         # Everything before this suffix falls out of the drafter's sliding window.
         @drafter.rewind(nil)
