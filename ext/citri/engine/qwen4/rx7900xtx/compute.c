@@ -196,6 +196,20 @@ static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
     return submit(&s);
 }
 
+static VALUE r_vram_available(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint64_t bytes;
+    int status = citri_vram_available(NIL_P(index) ? -1 : NUM2INT(index), &bytes, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return ULL2NUM(bytes);
+}
+
+static VALUE r_pci_address(VALUE self, VALUE ctx) {
+    char address[16];
+    return citri_pci_address(gpu(ctx), address) ? Qnil : rb_str_new_cstr(address);
+}
+
 static VALUE r_upload(VALUE self, VALUE ctx) {
     Submission s = {.kind = SUBMIT_UPLOAD, .c = gpu(ctx)};
     return submit(&s);
@@ -391,6 +405,8 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
+    rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 2);

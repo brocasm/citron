@@ -20,6 +20,15 @@ class Citri::Engine::Qwen4::RX7900XTX
     # so that a context the card cannot hold fails before the first request.
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
+    # The VRAM that the image encoder could have.
+    def room_for_images = Compute.vram_available(@gpu_index)
+
+    # Without images (when the image encoder cannot fit).
+    def disable_images
+      @images = nil
+      @target.images = nil if @target
+    end
+
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
@@ -40,6 +49,8 @@ class Citri::Engine::Qwen4::RX7900XTX
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
+      # The new graphs allocate their memory anew, so the encoder gives it up.
+      @images&.close_gpu
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
@@ -51,6 +62,20 @@ class Citri::Engine::Qwen4::RX7900XTX
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
+      if @images
+        @images.gpu_address = Compute.pci_address(@target.context)
+        @images.gate = method(:make_room)
+      end
+    end
+
+    # Before the image encoder opens on the GPU (Images#gate): refuses the
+    # image when bytes of VRAM are not free.
+    def make_room(bytes)
+      available = Compute.vram_available(@gpu_index)
+      return if available >= bytes
+      message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
+      warn "error: refusing an image: #{message}"
+      raise ArgumentError, message
     end
 
     # Prefills ids[pos...stop], injecting the drafter's features.

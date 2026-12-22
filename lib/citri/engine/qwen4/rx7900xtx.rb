@@ -82,6 +82,14 @@ class Citri::Engine::Qwen4::RX7900XTX
     @cache = PromptCache.new(@model,@vocab,@context_size,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
                              sessions:sessions,ram_mib:budget,storage:storage,images:@images)
     @cache.allocate(@defaults)
+    if @images && (room = @cache.room_for_images) < @images.gpu_bytes
+      @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
+                    "#{room / 2**20} MiB are free"
+      warn "warning: #{@vision_off}"
+      @cache.disable_images
+      @images.close
+      @images = nil
+    end
   end
 
   def close
@@ -190,7 +198,7 @@ class Citri::Engine::Qwen4::RX7900XTX
   # encodes those that prefill reaches.
   def with_images(ids, images)
     return [ids, {}] if images.empty?
-    raise ArgumentError, 'images need a server started with --mmproj' unless @images
+    raise ArgumentError, @vision_off || 'images need a server started with --mmproj' unless @images
     raise ArgumentError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
     pending = {}
     expanded = images.map do |bytes|

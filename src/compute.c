@@ -221,6 +221,45 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+/* The device-local memory this process may still allocate on the GPU that
+ * citri_create would pick (the memory budget less this process's usage, in
+ * the largest device-local heap), before any arena exists. */
+int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    error[0] = 0;
+    *bytes = 0;
+    VkInstance instance;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkResult rc = vkCreateInstance(&info, NULL, &instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, error);
+    if (rc == VK_SUCCESS) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+        vkGetPhysicalDeviceMemoryProperties2(gpu, &mem);
+        for (uint32_t h = 0; h < mem.memoryProperties.memoryHeapCount; ++h) {
+            if (!(mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            VkDeviceSize limit = budget.heapBudget[h] ? budget.heapBudget[h] : mem.memoryProperties.memoryHeaps[h].size;
+            VkDeviceSize left = limit > budget.heapUsage[h] ? limit - budget.heapUsage[h] : 0;
+            if (left > *bytes) *bytes = left;
+        }
+    }
+    vkDestroyInstance(instance, NULL);
+    return rc;
+}
+
+// The GPU's PCI address as "domain:bus:device.function", in lower case.
+int citri_pci_address(Compute *c, char out[16]) {
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pci};
+    vkGetPhysicalDeviceProperties2(c->gpu, &props);
+    if (!pci.pciBus && !pci.pciDevice && !pci.pciDomain) return VK_ERROR_FEATURE_NOT_PRESENT;
+    snprintf(out, 16, "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+    return VK_SUCCESS;
+}
+
 int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));

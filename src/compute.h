@@ -2,6 +2,8 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+int citri_pci_address(Compute *c, char out[16]);
 
 /* A mode names one recorded schedule: its kind in the top 8 bits and a
  * subtype in the low 24. */

@@ -6,6 +6,7 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "ggml-backend.h"
 
 #include <string.h>
 
@@ -38,9 +39,22 @@ static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
     if (w->video_ctx) mtmd_helper_video_free(w->video_ctx);
 }
 
-static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads) {
+// gpu: nil for the CPU, or the PCI address of the GPU to encode on (ggml's
+// device_id), which must be one of ggml's devices.
+static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads, VALUE gpu) {
     struct mtmd_context_params params = mtmd_context_params_default();
-    params.use_gpu = false;
+    params.use_gpu = !NIL_P(gpu);
+    if (params.use_gpu) {
+        const char *address = StringValueCStr(gpu);
+        for (size_t i = 0; i < ggml_backend_dev_count() && !params.device; ++i) {
+            ggml_backend_dev_t device = ggml_backend_dev_get(i);
+            struct ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(device, &props);
+            if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.device_id && !strcmp(props.device_id, address))
+                params.device = device;
+        }
+        if (!params.device) rb_raise(rb_eArgError, "ggml has no GPU at %s", address);
+    }
     params.use_mmap = true;
     params.n_threads = NUM2INT(threads);
     params.print_timings = false;
@@ -143,7 +157,7 @@ static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
 void citri_init_vision(VALUE citri) {
     vision_class = rb_define_class_under(citri, "Vision", rb_cObject);
     rb_undef_alloc_func(vision_class);
-    rb_define_singleton_method(vision_class, "native_open", vision_open, 4);
+    rb_define_singleton_method(vision_class, "native_open", vision_open, 5);
     rb_define_singleton_method(vision_class, "close", vision_close, 1);
     rb_define_singleton_method(vision_class, "encode", vision_encode, 2);
     rb_define_singleton_method(vision_class, "tokenize", vision_tokenize, 2);

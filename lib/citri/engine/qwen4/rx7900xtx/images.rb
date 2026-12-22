@@ -2,10 +2,11 @@ require_relative 'base'
 require 'digest'
 require 'etc'
 require_relative 'native'
+require_relative 'gguf'
 
 class Citri::Engine::Qwen4::RX7900XTX
-  # Images in prompts, encoded with the model's mmproj only when prefill
-  # reaches them. Each image token has a negative ID derived from the image's
+  # Images in prompts, encoded on the GPU with the model's mmproj only when
+  # prefill reaches them. Each image token has a negative ID derived from the image's
   # SHA-256, so the same image has the same IDs in every request (and across
   # restarts), different images do not share them, and prompt reuse compares
   # images by content. The model sees <|image_pad|> in their place.
@@ -27,14 +28,53 @@ class Citri::Engine::Qwen4::RX7900XTX
     def self.image?(id) = id.negative?
     def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
 
+    # The GPU memory the encoder takes beside its weights (the file): the
+    # buffers for the largest image (2,116 tokens) and the Vulkan context,
+    # 397 MiB as measured for 2,067 tokens, and some room. They depend on the
+    # projector's architecture, not on its quantization.
+    GPU_EXTRA = 450 * 2**20
+    # Qwen4's projector, whose GPU_EXTRA this is.
+    SHAPE = {'projector_type' => 'qwen3vl_merger', 'vision.embedding_length' => 1152, 'vision.block_count' => 27,
+             'vision.patch_size' => 16, 'vision.spatial_merge_size' => 2, 'vision.projection_dim' => 2048}.freeze
+
+    # Raises unless mmproj is a Qwen4 vision projector.
+    def self.check(mmproj)
+      meta = GGUF.new(mmproj).metadata
+      return if SHAPE.all? { |key, value| meta["clip.#{key}"] == value }
+      raise ArgumentError, "#{File.basename(mmproj)} is not a Qwen4 vision projector"
+    end
+
+    # The encoder opens on the GPU when an image is first encoded, after
+    # gate.call(gpu_bytes) makes room or raises, and close_gpu closes it. A
+    # CPU context, with the projector mapped from its file, only tokenizes.
+    attr_reader :gpu_bytes
+    attr_accessor :gate
+
+    # The PCI address of the GPU to encode on.
+    attr_writer :gpu_address
+
     def initialize(mmproj, vocab, width, threads: Etc.nprocessors)
-      @handle = Vision.native_open(mmproj, vocab, width, threads)
-      @width = width
+      self.class.check(mmproj)
+      @mmproj, @vocab, @threads, @width = mmproj, vocab, threads, width
+      @gpu_bytes = File.size(mmproj) + GPU_EXTRA
+      @handle = Vision.native_open(mmproj, vocab, width, threads, nil)
       @by_index = {}
       @lock = Mutex.new
     end
 
+    # Whether the encoder is open on the GPU.
+    def gpu_open? = !!@gpu_handle
+
+    # Closes the encoder on the GPU (true if it was open).
+    def close_gpu
+      return false unless @gpu_handle
+      Vision.close(@gpu_handle)
+      @gpu_handle = nil
+      true
+    end
+
     def close
+      close_gpu
       Vision.close(@handle) if @handle
       @handle = nil
     end
@@ -76,7 +116,7 @@ class Citri::Engine::Qwen4::RX7900XTX
                     .reject(&:embeddings)
       todo.each do |image|
         bytes = @pending&.[](image.index) or raise KeyError, 'the request did not send this image'
-        embeddings, = Vision.encode(@handle, bytes)
+        embeddings, = Vision.encode(encoder, bytes)
         raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
         image.embeddings = embeddings
       end
@@ -94,6 +134,15 @@ class Citri::Engine::Qwen4::RX7900XTX
       image, i = fetch(id)
       raise 'the image is not encoded' unless image.embeddings
       image.embeddings.byteslice(i*@width*4, @width*4)
+    end
+
+    private
+
+    def encoder
+      return @gpu_handle if @gpu_handle
+      raise 'the GPU to encode images on is not known yet' unless @gpu_address
+      @gate&.call(@gpu_bytes)
+      @gpu_handle = Vision.native_open(@mmproj, @vocab, @width, @threads, @gpu_address)
     end
   end
 

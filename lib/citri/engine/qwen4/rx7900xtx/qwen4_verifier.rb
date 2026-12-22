@@ -274,6 +274,9 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     attr_reader :tokens, :images
+
+    # The first group's context, on the device all the groups share.
+    def context = @chain.first
     attr_writer :langfix_phase
 
     # The encoder whose image tokens prompts may contain.
