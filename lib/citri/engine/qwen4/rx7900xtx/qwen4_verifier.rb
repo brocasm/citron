@@ -322,7 +322,9 @@ class Citri::Engine::Qwen4::RX7900XTX
       @tokens.slice!(position..)
       @position = position
       # Restoring a parked session replaces the history, which may be longer.
-      @rope.sync(@tokens)
+      # The rotary positions follow at the next run: a restored history may
+      # hold images that only the next request sends again.
+      @rope_stale = true
       @embedding.restore(history || @initial_history)
       @penalty_history = Images.plain(@tokens.last(Sampling::HISTORY)) if @penalty_history
       @pending = @deferred_restore = nil
@@ -437,6 +439,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
+      end
+      if @rope_stale
+        @rope.sync(@tokens.first(@position))
+        @rope_stale = false
       end
       raise 'rotary positions out of step' unless @rope.size == @position
       Qwen4Embedding.write_rope(@active,@rope.append(ids),head:head)

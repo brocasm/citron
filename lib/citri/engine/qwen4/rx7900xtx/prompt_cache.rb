@@ -1,3 +1,4 @@
+require 'digest'
 require_relative 'base'
 require_relative 'core'
 require_relative 'generation'
@@ -12,8 +13,20 @@ class Citri::Engine::Qwen4::RX7900XTX
       super(capacity, sessions: sessions, ram_mib: ram_mib, storage: storage)
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
+      @looped_name = looped
       @langfix = langfix
       @model, @vocab, @draft, @gpu_index = model, vocab, draft, gpu_index
+    end
+
+    # What a saved session (Citri::PromptCache#save_session) depends on: the
+    # model files, by name, size and a digest of their first 4 MiB (the
+    # metadata and the tensor layout), the options that change the state's
+    # layout, and the state's size.
+    def fingerprint
+      @files ||= [@model.path, @draft].compact.map do |path|
+        "#{File.basename(path)} #{File.size(path)} #{Digest::SHA256.hexdigest(File.binread(path, 4 << 20))}"
+      end
+      (['Qwen4/RX7900XTX'] + @files + [("looped #{@looped_name}" if @looped), ('langfix' if @langfix)].compact + ["state #{state_bytes}"]).join('; ')
     end
 
     # Allocates the device state of requests with these sampling settings,

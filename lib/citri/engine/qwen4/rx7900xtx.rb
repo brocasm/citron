@@ -92,6 +92,9 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
   end
 
+  # The prompt cache, for the core's session files (POST /slots).
+  def prompt_cache = @cache
+
   def close
     @cache&.close
     @images&.close
