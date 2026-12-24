@@ -59,8 +59,15 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
-desc 'Run the Ruby tests'
+desc 'Run the Ruby tests, with the citri core checked out next to this repository or else the installed gem'
 task test: :native do
+  core = File.expand_path('../citri/lib', __dir__)
+  if File.directory?(core)
+    ENV['RUBYLIB'] = [core, ENV['RUBYLIB']].compact.join(File::PATH_SEPARATOR)
+  else
+    # Fail here if no installed core is recent enough (as the gemspec requires).
+    gem 'citri', '~> 0.1', '>= 0.1.4'
+  end
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
 end
 

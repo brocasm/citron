@@ -234,8 +234,12 @@ class ServerTest < Minitest::Test
       assert_equal 400,status
       assert_equal 'invalid_request_error',JSON.parse(body).dig('error','type')
     end
+  end
+
+  # The core serves its one model under any name, as llama-server does.
+  def test_accepts_any_model_name
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
-    assert_equal 404,status
+    assert_equal 200,status
   end
 
   def test_requests_without_a_seed_sample_with_their_own
